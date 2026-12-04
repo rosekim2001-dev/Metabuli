@@ -475,13 +475,13 @@ LocalParameters::LocalParameters() :
                 "^[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?$"),
         DROP(DROP_ID,
                 "--drop",
-                "em: remove the least abundant species summing to this percent of the EM abundance",
-                "em: after EM, the species are taken least abundant (EM abundance, theta) first and removed while "
-                "their abundances sum to at most this percent (1 = 1%, 0.1 = 0.1%), as OPAL --filter does on a profile. "
+                "em: remove the least abundant species summing to this percent of the read mass",
+                "em: after EM, the species are taken least abundant first and removed while their abundances sum "
+                "to at most this percent (1 = 1%, 0.1 = 0.1%)."
                 "A read whose top species (highest posterior) was removed takes, with --read-groupings 1, its group's "
                 "assignment if it is in a group and is left unclassified if it is a singleton; without groups it is "
-                "re-assigned to its remaining candidates, unclassified if none is left. The EM abundances themselves "
-                "(_EM_report.tsv) are unaffected. 0 keeps every species. Default: 0",
+                "left unclassified."
+                "0 keeps every species. Default: 0",
                 typeid(double),
                 (void *) &dropPercent,
                 "^[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?$"),

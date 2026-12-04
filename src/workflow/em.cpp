@@ -606,10 +606,8 @@ bool loadGenomeSizes(
     const std::string fileName = dbDir + "/species2genomeSize.tsv";
     std::ifstream in(fileName);
     if (!in.is_open()) {
-        std::cout << "Warning: could not open " << fileName << "." << std::endl;
         return false;
     }
-    std::cout << "Genome sizes          : " << fileName << std::endl;
 
     std::string line;
     while (std::getline(in, line)) {
@@ -649,10 +647,11 @@ std::vector<double> buildLengthFactors(
 {
     std::vector<double> lengthFactor(cs.speciesList.size(), 1.0);
 
+    const std::string fileName = dbDir + "/species2genomeSize.tsv";
     std::unordered_map<TaxID, uint64_t> sp2genomeSize;
     if (!loadGenomeSizes(dbDir, sp2genomeSize)) {
-        std::cout << "Warning: no genome sizes are available; "
-                  << "using a length factor of 1.0 for every species." << std::endl;
+        std::cout << "species2genomeSize.tsv: NOT USED (" << fileName << " not found); "
+                  << "length factor = 1 for every species" << std::endl;
         return lengthFactor;
     }
 
@@ -683,12 +682,18 @@ std::vector<double> buildLengthFactors(
         lengthFactor[i] = fillFactor;
     }
 
-    std::cout << "Length factor         : 1/genomeSize"
-              << " (" << missingIdx.size() << "/" << cs.speciesList.size() << " species without a size";
-    if (!missingIdx.empty()) {
-        std::cout << ", given the median factor " << fillFactor;
+    if (knownFactors.empty()) {
+        std::cout << "species2genomeSize.tsv: NOT USED (" << fileName << " has no candidate species); "
+                  << "length factor = 1 for every species" << std::endl;
+        return lengthFactor;
     }
-    std::cout << ")" << std::endl;
+    std::cout << "species2genomeSize.tsv: USED (" << fileName << "); length factor = 1/genome size for "
+              << knownFactors.size() << "/" << cs.speciesList.size() << " species";
+    if (!missingIdx.empty()) {
+        std::cout << ", the median factor " << fillFactor << " for the " << missingIdx.size()
+                  << " not in the file";
+    }
+    std::cout << std::endl;
     return lengthFactor;
 }
 
@@ -732,17 +737,15 @@ double meanLogLikelihood(
         : 0.0;
 }
 
-// One EM update. Returns the mean log-likelihood of the INPUT theta, which the
-// per-query denominators give away for free.
-double emStep(
+// The E-step: adds each query's mass, split over its candidates by posterior, into out.
+// Returns the summed log-likelihood of theta.
+double addPosteriorMass(
     const CandidateSet &cs,
     const std::vector<double> &theta,
     const std::vector<double> &lengthFactor,
-    const std::vector<double> &priorTerm,
     double alpha,
     std::vector<double> &out)
 {
-    out = priorTerm;
     const size_t queryCnt = cs.queryCount();
     double llTotal = 0.0;
 
@@ -791,11 +794,38 @@ double emStep(
             llTotal += llLocal;
         }
     }
+    return llTotal;
+}
 
+// One EM update. Returns the mean log-likelihood of the INPUT theta, which the
+// per-query denominators give away for free.
+double emStep(
+    const CandidateSet &cs,
+    const std::vector<double> &theta,
+    const std::vector<double> &lengthFactor,
+    const std::vector<double> &priorTerm,
+    double alpha,
+    std::vector<double> &out)
+{
+    out = priorTerm;
+    const double llTotal = addPosteriorMass(cs, theta, lengthFactor, alpha, out);
     normalize(out);
     return (cs.totalMass > 0.0)
         ? llTotal / cs.totalMass
         : 0.0;
+}
+
+// Read mass per species: the reads (group members, with --group-weight 1) the final theta
+// gives it by posterior -- theta's own share of R without the uniform prior, which lifts
+// every species, read or not, by phi / (S (1 + phi)).
+std::vector<double> readMassOf(
+    const CandidateSet &cs,
+    const std::vector<double> &theta,
+    const std::vector<double> &lengthFactor)
+{
+    std::vector<double> mass(theta.size(), 0.0);
+    addPosteriorMass(cs, theta, lengthFactor, ABUNDANCE_EXPONENT, mass);
+    return mass;
 }
 
 std::vector<double> runEm(
@@ -1191,8 +1221,9 @@ struct SpeciesFilter {
         return ownOffsets.empty() ? 0 : ownOffsets.size() - 1;
     }
 
-    bool isSingleton(uint32_t query) const {
-        return grouped && query >= groupCount;
+    // A query of one read: every query without groups, a singleton with them.
+    bool isSingleRead(uint32_t query) const {
+        return !grouped || query >= groupCount;
     }
 
     // The top species of the unit this read's label comes from was removed.
@@ -1201,9 +1232,9 @@ struct SpeciesFilter {
         return own != NO_INDEX ? ownTopDropped[own] != 0 : queryTopDropped[query] != 0;
     }
 
-    // A singleton whose top species was removed: deleted, left unclassified.
+    // A single read whose top species was removed: deleted, left unclassified.
     bool readDeleted(size_t read, uint32_t query) const {
-        return isSingleton(query) && topDropped(read, query);
+        return isSingleRead(query) && topDropped(read, query);
     }
 
     // A grouped read classified on its own whose top species was removed: labelled
@@ -1300,6 +1331,7 @@ uint32_t topSpecies(
 void filterSpecies(
     const CandidateSet &cs,
     const std::vector<double> &theta,
+    const std::vector<double> &readMass,
     const std::vector<double> &lengthFactor,
     double dropPercent,
     SpeciesFilter &filter)
@@ -1345,26 +1377,26 @@ void filterSpecies(
         }
     }
 
-    // Least abundant first, ties to the larger taxon id; a species is dropped while the
-    // running sum of theta stays within the tail, as OPAL keeps a taxon once its sum passes.
+    // Least read mass first, ties to the larger taxon id; a species is dropped while the
+    // running sum stays within the tail, as OPAL keeps a taxon once its sum passes.
     size_t removedSpecies = 0;
     if (dropPercent > 0.0) {
         std::vector<uint32_t> order(speciesCnt);
         double total = 0.0;
         for (size_t s = 0; s < speciesCnt; ++s) {
             order[s] = static_cast<uint32_t>(s);
-            total += theta[s];
+            total += readMass[s];
         }
         std::sort(order.begin(), order.end(), [&](uint32_t x, uint32_t y) {
-            if (theta[x] != theta[y]) {
-                return theta[x] < theta[y];
+            if (readMass[x] != readMass[y]) {
+                return readMass[x] < readMass[y];
             }
             return cs.speciesList[x] > cs.speciesList[y];
         });
         const double tail = dropPercent / 100.0 * total;
         double sum = 0.0;
         for (const uint32_t s : order) {
-            sum += theta[s];
+            sum += readMass[s];
             if (sum > tail) {
                 break;
             }
@@ -1387,7 +1419,7 @@ void filterSpecies(
         }
     }
 
-    std::cout << "Dropped abundance tail: " << dropPercent << "%: " << removedSpecies << "/"
+    std::cout << "Dropped read-mass tail: " << dropPercent << "%: " << removedSpecies << "/"
               << speciesCnt << " species removed, the top species of " << affected << "/" << topped
               << " reads" << std::endl;
     if (removedSpecies == speciesCnt && speciesCnt > 0) {
@@ -1459,7 +1491,7 @@ void writeGroupTable(
 //   <out>_classifications.tsv  per-read reclassification, same columns as classify-candidates
 //   <out>_report.tsv           taxonomy report over those reclassified reads
 //   <out>_EM_report.tsv        taxonomy report over the raw EM abundances
-//   <out>_abundance.tsv        per-species EM abundance, length factor, reads it tops, and
+//   <out>_abundance.tsv        per-species EM abundance, read mass, reads it tops, and
 //                              whether --drop removed it
 //   <out>_groups.tsv           (--read-groupings 1) per-group pooled scores and assignment
 
@@ -1658,13 +1690,14 @@ int emAlgorithm(int argc, const char **argv, const Command &command) {
     std::cout << "Running EM ..." << std::endl;
     const std::vector<double> theta = runEm(cs, lengthFactorByIdx, par);
     printAbundanceDistribution(theta);
+    const std::vector<double> readMass = readMassOf(cs, theta, lengthFactorByIdx);
 
-    // --- --drop: remove the least abundant species, and the reads they top ---
+    // --- --drop: remove the species of least read mass ---
     std::cout << "--------------------" << std::endl;
     std::cout << "Filtering species (--drop " << par.dropPercent << "%) ..." << std::endl;
     SpeciesFilter filter;
     prepareSpeciesFilter(reader, entryCount, par, cs, useGroups ? &gq : nullptr, filter);
-    filterSpecies(cs, theta, lengthFactorByIdx, par.dropPercent, filter);
+    filterSpecies(cs, theta, readMass, lengthFactorByIdx, par.dropPercent, filter);
 
     // Species-keyed views for the per-read pass: the surviving species only.
     std::unordered_map<TaxID, double> thetaBySp;
@@ -1719,9 +1752,9 @@ int emAlgorithm(int argc, const char **argv, const Command &command) {
     size_t groupLabelledCnt = 0;   // grouped reads that took their group's assignment
     size_t groupKeptOwnCnt = 0;    // grouped reads above --group-max-idscore, classified on their own
     // Reads whose top species --drop removed, by what became of them.
-    size_t deletedCnt = 0;         // singletons (--read-groupings 1), left unclassified
+    size_t deletedCnt = 0;         // single reads (singletons, or every read without groups), left unclassified
     size_t toGroupCnt = 0;         // grouped reads above --group-max-idscore, given their group's assignment
-    size_t relabelledCnt = 0;      // the others: classified from the species they have left
+    size_t relabelledCnt = 0;      // reads of a group, classified from the species it has left
     size_t lostCnt = 0;            // of the last two, those left with nothing (unclassified)
 
     const ScoreModel scoreModel(par);
@@ -1810,11 +1843,12 @@ int emAlgorithm(int argc, const char **argv, const Command &command) {
         if (useGroups) {
             std::cout << deletedCnt << " singletons deleted, " << toGroupCnt
                       << " given their group's assignment, " << relabelledCnt
-                      << " took a group classified from its remaining species";
+                      << " took a group classified from its remaining species; " << lostCnt
+                      << " of the kept ones had nothing left (unclassified)";
         } else {
-            std::cout << relabelledCnt << " re-assigned to their remaining candidates";
+            std::cout << deletedCnt << " deleted (left unclassified)";
         }
-        std::cout << "; " << lostCnt << " of the kept ones had nothing left (unclassified)" << std::endl;
+        std::cout << std::endl;
     }
     if (useGroups) {
         std::cout << "Grouped reads         : " << groupLabelledCnt << " took their group's assignment (idScore <= "
@@ -1869,12 +1903,11 @@ int emAlgorithm(int argc, const char **argv, const Command &command) {
         if (!abundanceFile.is_open()) {
             std::cerr << "Error: could not open " << abundanceFileName << " for writing." << std::endl;
         } else {
-            abundanceFile << "#speciesId\tabundance\testimated_reads\tlength_factor\ttop_reads\tremoved\n";
+            abundanceFile << "#speciesId\tabundance\tread_mass\ttop_mapped_reads#\tDropped\n";
             for (const size_t i : order) {
                 abundanceFile << taxonomy->getOriginalTaxID(cs.speciesList[i]) << '\t'
                               << theta[i] << '\t'
-                              << (theta[i] * cs.totalMass) << '\t'
-                              << lengthFactorByIdx[i] << '\t'
+                              << readMass[i] << '\t'
                               << filter.topReads[i] << '\t'
                               << static_cast<int>(filter.dropped[i]) << '\n';
             }
@@ -1882,12 +1915,11 @@ int emAlgorithm(int argc, const char **argv, const Command &command) {
         }
 
         std::cout << "--------------------" << std::endl;
-        std::cout << "speciesId\tabundance\testimated_reads" << std::endl;
+        std::cout << "speciesId\tabundance" << std::endl;
         for (size_t r = 0; r < order.size() && r < MAX_REPORT_ROWS; ++r) {
             const size_t i = order[r];
             std::cout << taxonomy->getOriginalTaxID(cs.speciesList[i]) << '\t'
-                      << theta[i] << '\t'
-                      << (theta[i] * cs.totalMass) << std::endl;
+                      << theta[i] << std::endl;
         }
         if (order.size() > MAX_REPORT_ROWS) {
             std::cout << "... (" << (order.size() - MAX_REPORT_ROWS) << " more species)" << std::endl;
