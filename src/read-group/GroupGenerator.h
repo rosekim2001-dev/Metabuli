@@ -212,4 +212,24 @@ public:
 };
 
 
+// ---------------------------------------------------------------------------
+// Grouping entry points of `em --read-groupings 1` (workflow/em-grouping.cpp).
+// em groups the reads itself only with the k-mer grouping, which this branch does not have (its
+// `grouping` command is switched off), so prepareGroupGeneration always refuses and em reads the
+// groupMap/groups made beforehand from <out dir>/grouping.
+// ---------------------------------------------------------------------------
+
+// Grouping defaults em applies before parsing its flags. Nothing to set here.
+void setGroupGenerationDefaults(LocalParameters & par);
+
+// Always false, with the reason in `error`.
+bool prepareGroupGeneration(LocalParameters & par, const std::string & commonKmerDb, std::string & error,
+                            bool adoptDbKmerSettings = false);
+
+// Not reached: em calls it only after prepareGroupGeneration succeeds. Returns false.
+bool runReadGrouping(LocalParameters & par,
+                     const std::vector<std::string> & queryFiles,
+                     const std::string & commonKmerDb,
+                     const std::string & outDir);
+
 #endif // GROUP_GENERATOR_H

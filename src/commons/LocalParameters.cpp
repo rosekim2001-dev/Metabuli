@@ -392,6 +392,110 @@ LocalParameters::LocalParameters() :
                  typeid(std::string),
                  (void *) &queryFile,
                  "^.*$"),
+        PRIOR_MASS(PRIOR_MASS_ID,
+                "--prior-mass",
+                "em: uniform M-step pseudocount, as a fraction of total read mass",
+                "em: adds phi * R / S to every species in the M-step, where R is the number of reads with "
+                "candidates and S the species count. 0 disables it. Default: 0.01",
+                typeid(double),
+                (void *) &priorMass,
+                "^[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?$"),
+        LCA_POSTERIOR(LCA_POSTERIOR_ID,
+                "--lca-posterior",
+                "em: cumulative posterior mass used to reclassify a read",
+                "em: per read, take species best-first until their normalized posteriors sum to this much, then assign their LCA (0.0-1.0). "
+                "Lower = more specific (often a single species); higher = more conservative (higher-rank LCA). Default: 0.7",
+                typeid(double),
+                (void *) &lcaPosterior,
+                "^[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?$"),
+        DROP(DROP_ID,
+                "--drop",
+                "em: remove the least abundant species summing to this percent of the read mass",
+                "em: after EM, the species are taken least abundant first and removed while their abundances sum "
+                "to at most this percent (1 = 1%, 0.1 = 0.1%)."
+                "A read whose top species (highest posterior) was removed takes, with --read-groupings 1, its group's "
+                "assignment if it is in a group and is left unclassified if it is a singleton; without groups it is "
+                "left unclassified. 0 keeps every species. Default: 0",
+                typeid(double),
+                (void *) &dropPercent,
+                "^[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?$"),
+        MAX_ITER(MAX_ITER_ID,
+                "--max-iter",
+                "em: max number of EM iterations",
+                "em: hard cap on EM iterations. Default: 1000",
+                typeid(int),
+                (void *) &maxIter,
+                "^[1-9][0-9]*$"),
+        TOL(TOL_ID,
+                "--tol",
+                "em: convergence tolerance",
+                "em: converged once max|theta_new - theta_old| over all species falls below this. Default: 1e-6",
+                typeid(double),
+                (void *) &tol,
+                "^[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?$"),
+        EM_SCORE_MODE(EM_SCORE_MODE_ID,
+                "--em-score-mode",
+                "em: how a candidate's score becomes its likelihood weight",
+                "em: 0 = idScore^p (--score-power). 1 = exp(lambda * (S - S_best)), where S = idScore * read length "
+                "is the read's match score in nucleotides (a matching codon adds 3, one with a single mismatch 1.5) "
+                "and S_best is the read's best candidate (--lambda). Default: 1",
+                typeid(int),
+                (void *) &emScoreMode,
+                "^[0-1]$"),
+        EM_LAMBDA(EM_LAMBDA_ID,
+                "--lambda",
+                "em: lambda of --em-score-mode 1, per nucleotide of match score",
+                "em: the weight of a candidate S nucleotides of match score below the read's best is exp(-lambda * S), "
+                "the scale an alignment score's lambda plays. One mismatched nucleotide costs 1.5, so it divides the "
+                "weight by exp(1.5 * lambda). Larger lambda trusts the score more and the abundance less. Default: 0.1",
+                typeid(double),
+                (void *) &emLambda,
+                "^[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?$"),
+        SCORE_POWER(SCORE_POWER_ID,
+                "--score-power",
+                "em: exponent applied to the candidate idScore (--em-score-mode 0)",
+                "em: with --em-score-mode 0 the likelihood weight uses idScore^p. p=1 uses the raw score; larger p sharpens the per-read posterior. Default: 3.0",
+                typeid(double),
+                (void *) &scorePower,
+                "^[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?$"),
+        READ_GROUPINGS(READ_GROUPINGS_ID,
+                "--read-groupings",
+                "em: 1 = run the EM over read groups instead of single reads",
+                "em: 1 makes each read group one EM query, scored by its members' mean score per species; ungrouped "
+                "reads stay single. Groups come from <out dir>/grouping (groupMap, groups), made beforehand by "
+                "the k-mer grouping. 0 = per-read EM. Default: 0",
+                typeid(int),
+                (void *) &readGroupings,
+                "^[0-1]$"),
+        GROUP_WEIGHT(GROUP_WEIGHT_ID,
+                "--group-weight",
+                "em: 1 = a read group weighs its read count in the M-step, 0 = every query weighs 1",
+                "em: with --read-groupings 1, 1 lets a group of n reads contribute n reads of posterior mass, so "
+                "abundances and expected read counts stay in read units; 0 counts every group once, like a single "
+                "read. Default: 1",
+                typeid(int),
+                (void *) &groupWeight,
+                "^[0-1]$"),
+        GROUP_MAX_IDSCORE(GROUP_MAX_IDSCORE_ID,
+                "--group-max-idscore",
+                "em: a grouped read takes its group's assignment only if its own idScore is at or below this",
+                "em: with --read-groupings 1, a read in a group whose own Metabuli idScore (that of its best candidate; "
+                "0 without one) is at or below this value is labelled with the group's EM assignment. A read above it "
+                "keeps the per-read EM reclassification it would get without grouping. The EM itself still pools every "
+                "member, so confident reads keep informing their group. 1 gives every grouped read the group's "
+                "assignment. Default: 0.2",
+                typeid(float),
+                (void *) &groupMaxIdScore,
+                "^(0(\\.[0-9]+)?|1(\\.0+)?)$"),
+        COMMON_KMER_DB(COMMON_KMER_DB_ID,
+                "--common-kmer-db",
+                "em: not available in this branch; groups come from <out dir>/grouping",
+                "em: this branch's `grouping` command is the vote-based one, so em cannot group the reads itself. "
+                "Make groupMap and groups with the k-mer grouping (`metabuli grouping` of the em-abundance-estimation "
+                "branch, or Metamoim), put them into <out dir>/grouping and leave --query-file and --common-kmer-db out",
+                typeid(std::string),
+                (void *) &commonKmerDb,
+                "^.*$"),
         EXP_TIEBREAK(EXP_TIEBREAK_ID,
                  "--exp-tiebreak",
                  "Experiment: break true-vs-other species ties toward gated 'true' species (classify-candidates)",
@@ -989,6 +1093,18 @@ LocalParameters::LocalParameters() :
     maxTieCredit = 0;
     minUniqueBreadthRatio = 0.0f;
     expTieBreak = 0;
+    priorMass = 0.01;
+    lcaPosterior = 0.7;
+    dropPercent = 0.0;
+    maxIter = 1000;
+    tol = 1e-6;
+    emScoreMode = 1;
+    emLambda = 0.1;
+    scorePower = 3.0;
+    readGroupings = 0;
+    groupWeight = 1;
+    groupMaxIdScore = 0.2f;
+    commonKmerDb = "";
     // Superkingdom taxonomy id
     virusTaxId = 10239;
     bacteriaTaxId = 2;
@@ -1247,6 +1363,30 @@ LocalParameters::LocalParameters() :
     // across the two steps so a species that survives filtering resolves the same
     // way at classification time.
     filterCandidates.push_back(&MIN_SCORE);
+
+    // em (EM abundance estimation + reclassification from a candidate DB)
+    emAlgorithm.push_back(&PARAM_THREADS);
+    emAlgorithm.push_back(&PRINT_LINEAGE);
+    // M-step prior
+    emAlgorithm.push_back(&PRIOR_MASS);
+    // likelihood weight shape
+    emAlgorithm.push_back(&EM_SCORE_MODE);
+    emAlgorithm.push_back(&EM_LAMBDA);
+    emAlgorithm.push_back(&SCORE_POWER);
+    // iteration control
+    emAlgorithm.push_back(&MAX_ITER);
+    emAlgorithm.push_back(&TOL);
+    // reclassification
+    emAlgorithm.push_back(&LCA_POSTERIOR);
+    emAlgorithm.push_back(&DROP);
+    // read grouping
+    emAlgorithm.push_back(&READ_GROUPINGS);
+    emAlgorithm.push_back(&GROUP_WEIGHT);
+    emAlgorithm.push_back(&GROUP_MAX_IDSCORE);
+    // built-in grouping inputs (used when --group-dir is not given); the grouping itself runs
+    // with the `grouping` command's defaults -- tune it there, not here
+    emAlgorithm.push_back(&QUERY_FILE);
+    emAlgorithm.push_back(&COMMON_KMER_DB);
 
     // view-candidates (dump a species-candidate DB to human-readable TSV)
     viewCandidates.push_back(&PARAM_THREADS);

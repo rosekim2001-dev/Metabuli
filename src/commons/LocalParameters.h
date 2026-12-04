@@ -32,6 +32,7 @@ public:
     std::vector<MMseqsParameter*> createCandidates;
     std::vector<MMseqsParameter*> filterCandidates;
     std::vector<MMseqsParameter*> viewCandidates;
+    std::vector<MMseqsParameter*> emAlgorithm;
     std::vector<MMseqsParameter*> inspectCandidates;
     std::vector<MMseqsParameter*> extractUniqueCandidates;
     std::vector<MMseqsParameter*> groupGeneration;
@@ -122,6 +123,26 @@ public:
     PARAMETER(UNCLASSIFIED)
     PARAMETER(QUERY_FILE)
     PARAMETER(EXP_TIEBREAK)
+
+    // em: EM abundance estimation + reclassification from a candidate DB.
+    // The M-step prior and its weight.
+    PARAMETER(PRIOR_MASS)
+    // Reclassification (posterior -> taxon) knobs.
+    PARAMETER(LCA_POSTERIOR)
+    PARAMETER(DROP)
+    // Iteration control.
+    PARAMETER(MAX_ITER)
+    PARAMETER(TOL)
+    // Likelihood-weight shape: f(score) * abundance * lengthFactor.
+    PARAMETER(EM_SCORE_MODE)
+    PARAMETER(EM_LAMBDA)
+    PARAMETER(SCORE_POWER)
+    // Read grouping: pool each read group's candidates into one EM query.
+    PARAMETER(READ_GROUPINGS)
+    PARAMETER(GROUP_WEIGHT)
+    PARAMETER(GROUP_MAX_IDSCORE)
+    // em: common k-mer DB for the built-in read grouping
+    PARAMETER(COMMON_KMER_DB)
 
     // classify || refine-report
     PARAMETER(MIN_AVG_SCORE)
@@ -286,6 +307,21 @@ public:
     std::string mappingOutput;
     int unclassified = 0;      // --unclassified: also write out the reads left unclassified
     std::string queryFile;     // --query-file: original FASTA/Q read file(s) for --unclassified with classify-candidates
+
+    // em: EM abundance estimation + reclassification from a candidate DB
+    double priorMass;      // phi: uniform pseudocount as a fraction of total read mass
+    double lcaPosterior;   // reclassify-EM: stop adding species once posterior mass reaches this
+    double dropPercent;    // reclassify-EM: remove the least abundant species (percent of theta), and their reads
+    int maxIter;           // hard iteration cap
+    double tol;            // convergence tolerance on max|theta_new - theta_old|
+    int emScoreMode;       // 0: idScore^p, 1: exp(lambda * (S - S_best)) with S = idScore * read length
+    double emLambda;       // lambda of --em-score-mode 1, per nucleotide of match score
+    double scorePower;     // exponent applied to the candidate idScore (--em-score-mode 0)
+    int readGroupings;     // 1: run the EM over read groups (<out dir>/grouping) instead of single reads
+    int groupWeight;       // 1: a group carries its read count in the M-step, 0: every query counts once
+    float groupMaxIdScore; // grouped reads take the group's assignment only at or below this idScore
+    std::string commonKmerDb; // em --read-groupings 1: common k-mer DB to group the reads against
+
     int expTieBreak;           // classify-candidates experiment: gate species into a "true" set (--min-avg-score/--min-unique-ratio/--min-breadth-ratio etc.) and resolve true-vs-other read ties toward the true species
     bool candidateOnly; // create-candidates: write species-candidate DB and skip classification
     float minAvgScore;
