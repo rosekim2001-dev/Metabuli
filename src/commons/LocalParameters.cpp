@@ -404,20 +404,27 @@ LocalParameters::LocalParameters() :
                 "--lca-posterior",
                 "em: cumulative posterior mass used to reclassify a read",
                 "em: per read, take species best-first until their normalized posteriors sum to this much, then assign their LCA (0.0-1.0). "
-                "Lower = more specific (often a single species); higher = more conservative (higher-rank LCA). Default: 0.7",
+                "Lower = more specific (often a single species); higher = more conservative (higher-rank LCA). Default: 0.9",
                 typeid(double),
                 (void *) &lcaPosterior,
                 "^[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?$"),
-        DROP(DROP_ID,
-                "--drop",
-                "em: remove the least abundant species summing to this percent of the read mass",
-                "em: after EM, the species are taken least abundant first and removed while their abundances sum "
-                "to at most this percent (1 = 1%, 0.1 = 0.1%)."
-                "A read whose top species (highest posterior) was removed takes, with --read-groupings 1, its group's "
-                "assignment if it is in a group and is left unclassified if it is a singleton; without groups it is "
-                "left unclassified. 0 keeps every species. Default: 0",
+        FILTER_TOP_RATIO(FILTER_TOP_RATIO_ID,
+                "--filter-top-ratio",
+                "em: remove the species whose top reads / read mass is below this, then refit the EM",
+                "em: remove a species when the reads it tops (highest posterior) over the sum of its posteriors "
+                "is below this, or it fails --filter-breadth. The EM is refitted until none is removed. "
+                "0 disables. Default: 0.5",
                 typeid(double),
-                (void *) &dropPercent,
+                (void *) &filterTopRatio,
+                "^[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?$"),
+        FILTER_BREADTH(FILTER_BREADTH_ID,
+                "--filter-breadth",
+                "em: remove the species whose breadth is below this, then refit the EM",
+                "em: as --filter-top-ratio, for the breadth: the expected fraction of the genome covered by "
+                "its reads, weighted by their posteriors. Species without k-mer positions or a genome size are "
+                "kept. Default: 0.05",
+                typeid(double),
+                (void *) &filterBreadth,
                 "^[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?$"),
         MAX_ITER(MAX_ITER_ID,
                 "--max-iter",
@@ -1094,8 +1101,9 @@ LocalParameters::LocalParameters() :
     minUniqueBreadthRatio = 0.0f;
     expTieBreak = 0;
     priorMass = 0.01;
-    lcaPosterior = 0.7;
-    dropPercent = 0.0;
+    lcaPosterior = 0.9;
+    filterTopRatio = 0.5;
+    filterBreadth = 0.05;
     maxIter = 1000;
     tol = 1e-6;
     emScoreMode = 1;
@@ -1378,7 +1386,8 @@ LocalParameters::LocalParameters() :
     emAlgorithm.push_back(&TOL);
     // reclassification
     emAlgorithm.push_back(&LCA_POSTERIOR);
-    emAlgorithm.push_back(&DROP);
+    emAlgorithm.push_back(&FILTER_TOP_RATIO);
+    emAlgorithm.push_back(&FILTER_BREADTH);
     // read grouping
     emAlgorithm.push_back(&READ_GROUPINGS);
     emAlgorithm.push_back(&GROUP_WEIGHT);

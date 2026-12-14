@@ -129,7 +129,8 @@ public:
     PARAMETER(PRIOR_MASS)
     // Reclassification (posterior -> taxon) knobs.
     PARAMETER(LCA_POSTERIOR)
-    PARAMETER(DROP)
+    PARAMETER(FILTER_TOP_RATIO)
+    PARAMETER(FILTER_BREADTH)
     // Iteration control.
     PARAMETER(MAX_ITER)
     PARAMETER(TOL)
@@ -311,7 +312,8 @@ public:
     // em: EM abundance estimation + reclassification from a candidate DB
     double priorMass;      // phi: uniform pseudocount as a fraction of total read mass
     double lcaPosterior;   // reclassify-EM: stop adding species once posterior mass reaches this
-    double dropPercent;    // reclassify-EM: remove the least abundant species (percent of theta), and their reads
+    double filterTopRatio;     // em: remove species with top reads / read mass below this, then refit
+    double filterBreadth; // em: remove species with breadth below this, then refit
     int maxIter;           // hard iteration cap
     double tol;            // convergence tolerance on max|theta_new - theta_old|
     int emScoreMode;       // 0: idScore^p, 1: exp(lambda * (S - S_best)) with S = idScore * read length

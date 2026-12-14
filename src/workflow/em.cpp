@@ -828,12 +828,187 @@ std::vector<double> readMassOf(
     return mass;
 }
 
+// ---------------------------------------------------------------------------
+// Breadth
+// ---------------------------------------------------------------------------
+//
+// mmseqs em-abundance's breadth (expectedCoveredLength / target length) on Metabuli's k-mer
+// positions. A species' genome is cut into B = min(genome size, 65535) position bins (a k-mer
+// at genome position p has posId p * B / size + 1, so a bin is size / B bp). A read covers the
+// bins of its k-mers matching the species, and is the species' with probability gamma, its
+// posterior on the species (a grouped read's is its group's):
+//   breadth = sum_bins [1 - prod_{reads covering the bin} (1 - gamma)] / B
+// the expected fraction of the genome the species' reads cover.
+
+constexpr uint64_t MAX_POSITION_BINS = 65535;   // posIds are 16 bit
+constexpr double NO_BREADTH = -1.0;             // breadth not evaluable
+
+struct Breadth {
+    std::vector<double> value;   // per species; NO_BREADTH without a genome size or positioned reads
+    bool anyPosition = false;    // the candidate DB holds k-mer positions
+};
+
+// One position bin of one read's candidate, for the breadth pass.
+struct BinHit {
+    uint32_t spIdx;
+    uint16_t bin;   // posId - 1
+    double gamma;
+};
+
+Breadth breadthOf(
+    CandidateDBReader &reader,
+    size_t entryCount,
+    const CandidateSet &cs,
+    const GroupedQueries *gq,
+    const std::vector<double> &theta,
+    const std::vector<double> &lengthFactor,
+    const std::unordered_map<TaxID, uint64_t> &sp2genomeSize)
+{
+    const size_t speciesCnt = cs.speciesList.size();
+    const size_t queryCnt = cs.queryCount();
+    std::vector<uint64_t> binCnt(speciesCnt, 0);   // 0: no genome size, not evaluable
+    for (size_t s = 0; s < speciesCnt; ++s) {
+        const auto it = sp2genomeSize.find(cs.speciesList[s]);
+        if (it != sp2genomeSize.end() && it->second > 0) {
+            binCnt[s] = std::min(it->second, MAX_POSITION_BINS);
+        }
+    }
+
+    std::vector<double> denom(queryCnt, 0.0);
+#ifdef OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (size_t q = 0; q < queryCnt; ++q) {
+        for (uint32_t j = cs.queryOffsets[q]; j < cs.queryOffsets[q + 1]; ++j) {
+            const uint32_t s = cs.obs[j].spIdx;
+            denom[q] += static_cast<double>(cs.obs[j].weight) * std::pow(theta[s], ABUNDANCE_EXPONENT)
+                        * lengthFactor[s];
+        }
+    }
+
+    // log prod (1 - gamma) per covered bin of each species.
+    std::vector<std::unordered_map<uint16_t, double>> logUncovered(speciesCnt);
+    Breadth result;
+    std::vector<std::vector<BinHit>> chunk;
+    for (size_t chunkStart = 0; chunkStart < entryCount; chunkStart += OUTPUT_CHUNK) {
+        const size_t chunkEnd = std::min(entryCount, chunkStart + OUTPUT_CHUNK);
+        chunk.assign(chunkEnd - chunkStart, std::vector<BinHit>());
+        bool chunkHasPosition = false;
+#ifdef OPENMP
+#pragma omp parallel shared(reader, cs, gq, theta, lengthFactor, denom, binCnt, chunk, chunkStart, chunkEnd) \
+        reduction(||:chunkHasPosition)
+#endif
+        {
+            int threadIdx = 0;
+#ifdef OPENMP
+            threadIdx = omp_get_thread_num();
+#endif
+            CandidateDBEntry entry;
+#ifdef OPENMP
+#pragma omp for schedule(dynamic, 256)
+#endif
+            for (size_t i = chunkStart; i < chunkEnd; ++i) {
+                if (!reader.getByIndex(i, entry, threadIdx)) {
+                    continue;
+                }
+                const uint32_t q = gq != nullptr ? gq->readQuery[i] : static_cast<uint32_t>(i);
+                if (denom[q] <= 0.0) {
+                    continue;
+                }
+                for (const SpeciesCandidate &candidate : entry.candidates) {
+                    // Sorted and deduplicated; 0 ("no position") entries sit at the front.
+                    const auto first = std::upper_bound(candidate.kmerPositions.begin(),
+                                                        candidate.kmerPositions.end(), uint16_t(0));
+                    if (first == candidate.kmerPositions.end()) {
+                        continue;
+                    }
+                    chunkHasPosition = true;
+                    const uint32_t sp = cs.sp2idx.at(candidate.speciesId);
+                    if (binCnt[sp] == 0) {
+                        continue;
+                    }
+                    double weight = 0.0;
+                    for (uint32_t j = cs.queryOffsets[q]; j < cs.queryOffsets[q + 1]; ++j) {
+                        if (cs.obs[j].spIdx == sp) {
+                            weight = static_cast<double>(cs.obs[j].weight);
+                            break;
+                        }
+                    }
+                    const double gamma = std::min(1.0, weight * std::pow(theta[sp], ABUNDANCE_EXPONENT)
+                                                           * lengthFactor[sp] / denom[q]);
+                    if (gamma <= 0.0) {
+                        continue;
+                    }
+                    for (auto it = first; it != candidate.kmerPositions.end() && *it <= binCnt[sp]; ++it) {
+                        chunk[i - chunkStart].push_back(BinHit{sp, static_cast<uint16_t>(*it - 1), gamma});
+                    }
+                }
+            }
+        }
+        result.anyPosition = result.anyPosition || chunkHasPosition;
+
+        // Each thread owns the species of its residue and takes the reads in order, so every
+        // product multiplies its terms in the same order at any thread count.
+#ifdef OPENMP
+#pragma omp parallel shared(chunk, logUncovered)
+#endif
+        {
+            size_t threadIdx = 0;
+            size_t threadCnt = 1;
+#ifdef OPENMP
+            threadIdx = static_cast<size_t>(omp_get_thread_num());
+            threadCnt = static_cast<size_t>(omp_get_num_threads());
+#endif
+            for (const std::vector<BinHit> &hits : chunk) {
+                for (const BinHit &hit : hits) {
+                    if (hit.spIdx % threadCnt != threadIdx) {
+                        continue;
+                    }
+                    // log1p(-1) = -inf: a read certainly on the species covers its bins.
+                    logUncovered[hit.spIdx][hit.bin] += std::log1p(-hit.gamma);
+                }
+            }
+        }
+    }
+
+    result.value.assign(speciesCnt, NO_BREADTH);
+#ifdef OPENMP
+#pragma omp parallel for schedule(dynamic, 64)
+#endif
+    for (size_t s = 0; s < speciesCnt; ++s) {
+        if (logUncovered[s].empty()) {
+            continue;
+        }
+        // Summed in bin order, independent of the hash map's layout.
+        std::vector<std::pair<uint16_t, double>> bins(logUncovered[s].begin(), logUncovered[s].end());
+        std::sort(bins.begin(), bins.end());
+        double covered = 0.0;
+        for (const auto &bin : bins) {
+            covered += 1.0 - std::exp(bin.second);
+        }
+        result.value[s] = covered / static_cast<double>(binCnt[s]);
+    }
+    return result;
+}
+
+// removed (optional): species taken out of the model; they get no prior and start at 0, so
+// they stay at 0. startTheta (optional): the theta to start from (a refit after removing species).
 std::vector<double> runEm(
     const CandidateSet &cs,
     const std::vector<double> &lengthFactor,
-    const LocalParameters &par)
+    const LocalParameters &par,
+    const std::vector<char> *removed = nullptr,
+    const std::vector<double> *startTheta = nullptr)
 {
     const size_t speciesCnt = cs.speciesList.size();
+    size_t activeCnt = speciesCnt;
+    if (removed != nullptr) {
+        activeCnt -= static_cast<size_t>(std::count_if(removed->begin(), removed->end(),
+                                                       [](char r) { return r != 0; }));
+    }
+    if (activeCnt == 0) {
+        return std::vector<double>(speciesCnt, 0.0);
+    }
 
     // Uniform Dirichlet pseudocount, constant across iterations and species.
     // Expressed as a fraction of the total read mass rather than as an absolute
@@ -841,13 +1016,27 @@ std::vector<double> runEm(
     //   priorTerm[s] = phi * R / S,  total prior mass = phi * R
     // With phi = 0 the update is plain EM.
     const double uniformTerm =
-        (speciesCnt > 0)
+        (activeCnt > 0)
             ? std::max(0.0, par.priorMass) * cs.totalMass
-                  / static_cast<double>(speciesCnt)
+                  / static_cast<double>(activeCnt)
             : 0.0;
-    const std::vector<double> priorTerm(speciesCnt, uniformTerm);
+    std::vector<double> priorTerm(speciesCnt, uniformTerm);
 
-    std::vector<double> x0(speciesCnt, 1.0 / static_cast<double>(speciesCnt));
+    std::vector<double> x0(speciesCnt, 1.0 / static_cast<double>(activeCnt));
+    if (startTheta != nullptr) {
+        x0 = *startTheta;
+    }
+    if (removed != nullptr) {
+        for (size_t s = 0; s < speciesCnt; ++s) {
+            if ((*removed)[s]) {
+                priorTerm[s] = 0.0;
+                x0[s] = 0.0;
+            }
+        }
+    }
+    if (startTheta != nullptr) {
+        normalize(x0);
+    }
     std::vector<double> x1(speciesCnt, 0.0);
     std::vector<double> x2(speciesCnt, 0.0);
     std::vector<double> xNew(speciesCnt, 0.0);
@@ -1019,7 +1208,7 @@ void unclassifiedRead(const CandidateDBEntry &entry, Query &query) {
     query.taxCnt.clear();
 }
 
-// theta holds the species that survived --drop only; the others are not candidates.
+// theta holds the species that survived the filter only; the others are not candidates.
 void reclassifyRead(
     const CandidateDBEntry &entry,
     const std::unordered_map<TaxID, double> &theta,
@@ -1092,7 +1281,7 @@ struct QueryAssignments {
 // or below --group-max-idscore then inherits the result, which is the point of
 // grouping: a read whose own candidates are weak, or absent, is labelled by the
 // reads it overlaps with. Members above it keep their per-read reclassification.
-// Species removed by --drop are not candidates; a group is classified from the
+// Species removed by the filter are not candidates; a group is classified from the
 // species it has left.
 void assignQueries(
     const CandidateSet &cs,
@@ -1198,7 +1387,7 @@ void fillGroupedRead(
 }
 
 // ---------------------------------------------------------------------------
-// --drop
+// Species filter
 // ---------------------------------------------------------------------------
 
 constexpr uint32_t NO_INDEX = UINT32_MAX;
@@ -1207,41 +1396,12 @@ struct SpeciesFilter {
     std::vector<uint32_t> queryReads;    // EM query -> reads labelled from it
     std::vector<Observation> ownObs;     // own units, CSR over ownOffsets
     std::vector<uint32_t> ownOffsets;
-    std::vector<uint32_t> ownOfRead;     // candidate DB index -> own unit (NO_INDEX: none); grouped only
-
-    bool grouped = false;                // --read-groupings 1
-    uint32_t groupCount = 0;             // queries below this are read groups
 
     std::vector<char> dropped;           // species index -> removed
     std::vector<uint64_t> topReads;      // species index -> reads it tops
-    std::vector<char> queryTopDropped;   // EM query -> its top species was removed
-    std::vector<char> ownTopDropped;     // own unit -> its top species was removed
 
     size_t ownCount() const {
         return ownOffsets.empty() ? 0 : ownOffsets.size() - 1;
-    }
-
-    // A query of one read: every query without groups, a singleton with them.
-    bool isSingleRead(uint32_t query) const {
-        return !grouped || query >= groupCount;
-    }
-
-    // The top species of the unit this read's label comes from was removed.
-    bool topDropped(size_t read, uint32_t query) const {
-        const uint32_t own = ownOfRead.empty() ? NO_INDEX : ownOfRead[read];
-        return own != NO_INDEX ? ownTopDropped[own] != 0 : queryTopDropped[query] != 0;
-    }
-
-    // A single read whose top species was removed: deleted, left unclassified.
-    bool readDeleted(size_t read, uint32_t query) const {
-        return isSingleRead(query) && topDropped(read, query);
-    }
-
-    // A grouped read classified on its own whose top species was removed: labelled
-    // with its group's assignment instead.
-    bool readToGroup(size_t read) const {
-        const uint32_t own = ownOfRead.empty() ? NO_INDEX : ownOfRead[read];
-        return own != NO_INDEX && ownTopDropped[own] != 0;
     }
 };
 
@@ -1256,8 +1416,6 @@ void prepareSpeciesFilter(
     const size_t queryCnt = cs.queryCount();
     filter.queryReads.assign(queryCnt, 0);
     filter.ownOffsets.assign(1, 0);
-    filter.grouped = gq != nullptr;
-    filter.groupCount = gq != nullptr ? gq->groupCount : 0;
     if (gq == nullptr) {
         for (size_t q = 0; q < queryCnt; ++q) {
             filter.queryReads[q] = cs.queryOffsets[q + 1] > cs.queryOffsets[q] ? 1 : 0;
@@ -1266,7 +1424,6 @@ void prepareSpeciesFilter(
     }
 
     const ScoreModel model(par);
-    filter.ownOfRead.assign(entryCount, NO_INDEX);
     CandidateDBEntry entry;
     for (size_t i = 0; i < entryCount; ++i) {
         const uint32_t q = gq->readQuery[i];
@@ -1292,7 +1449,6 @@ void prepareSpeciesFilter(
                 model.weight(model.score(candidate.idScore, entry.queryLength), best));
             filter.ownObs.push_back(observation);
         }
-        filter.ownOfRead[i] = static_cast<uint32_t>(filter.ownCount());
         filter.ownOffsets.push_back(static_cast<uint32_t>(filter.ownObs.size()));
     }
 }
@@ -1328,24 +1484,23 @@ uint32_t topSpecies(
     return top;
 }
 
-void filterSpecies(
+// The top species of every EM query (queryTop) and own unit (ownTop) among the species not
+// in removed, and the reads each species tops. Returns the reads with a top species.
+uint64_t findTops(
     const CandidateSet &cs,
     const std::vector<double> &theta,
-    const std::vector<double> &readMass,
     const std::vector<double> &lengthFactor,
-    double dropPercent,
-    SpeciesFilter &filter)
+    const SpeciesFilter &filter,
+    const std::vector<char> &removed,
+    std::vector<uint32_t> &queryTop,
+    std::vector<uint32_t> &ownTop,
+    std::vector<uint64_t> &topReads)
 {
-    const size_t speciesCnt = cs.speciesList.size();
     const size_t queryCnt = cs.queryCount();
     const size_t ownCnt = filter.ownCount();
-    filter.dropped.assign(speciesCnt, 0);
-    filter.topReads.assign(speciesCnt, 0);
-    filter.queryTopDropped.assign(queryCnt, 0);
-    filter.ownTopDropped.assign(ownCnt, 0);
-
-    std::vector<uint32_t> queryTop(queryCnt, NO_INDEX);
-    std::vector<uint32_t> ownTop(ownCnt, NO_INDEX);
+    queryTop.assign(queryCnt, NO_INDEX);
+    ownTop.assign(ownCnt, NO_INDEX);
+    topReads.assign(cs.speciesList.size(), 0);
 #ifdef OPENMP
 #pragma omp parallel for schedule(dynamic, 1024)
 #endif
@@ -1353,78 +1508,30 @@ void filterSpecies(
         queryTop[q] = filter.queryReads[q] == 0
                           ? NO_INDEX
                           : topSpecies(cs.obs, cs.queryOffsets[q], cs.queryOffsets[q + 1],
-                                       cs, theta, lengthFactor, filter.dropped);
+                                       cs, theta, lengthFactor, removed);
     }
 #ifdef OPENMP
 #pragma omp parallel for schedule(dynamic, 1024)
 #endif
     for (size_t u = 0; u < ownCnt; ++u) {
         ownTop[u] = topSpecies(filter.ownObs, filter.ownOffsets[u], filter.ownOffsets[u + 1],
-                               cs, theta, lengthFactor, filter.dropped);
+                               cs, theta, lengthFactor, removed);
     }
 
     uint64_t topped = 0;
     for (size_t q = 0; q < queryCnt; ++q) {
         if (queryTop[q] != NO_INDEX) {
-            filter.topReads[queryTop[q]] += filter.queryReads[q];
+            topReads[queryTop[q]] += filter.queryReads[q];
             topped += filter.queryReads[q];
         }
     }
     for (size_t u = 0; u < ownCnt; ++u) {
         if (ownTop[u] != NO_INDEX) {
-            filter.topReads[ownTop[u]] += 1;
+            topReads[ownTop[u]] += 1;
             ++topped;
         }
     }
-
-    // Least read mass first, ties to the larger taxon id; a species is dropped while the
-    // running sum stays within the tail, as OPAL keeps a taxon once its sum passes.
-    size_t removedSpecies = 0;
-    if (dropPercent > 0.0) {
-        std::vector<uint32_t> order(speciesCnt);
-        double total = 0.0;
-        for (size_t s = 0; s < speciesCnt; ++s) {
-            order[s] = static_cast<uint32_t>(s);
-            total += readMass[s];
-        }
-        std::sort(order.begin(), order.end(), [&](uint32_t x, uint32_t y) {
-            if (readMass[x] != readMass[y]) {
-                return readMass[x] < readMass[y];
-            }
-            return cs.speciesList[x] > cs.speciesList[y];
-        });
-        const double tail = dropPercent / 100.0 * total;
-        double sum = 0.0;
-        for (const uint32_t s : order) {
-            sum += readMass[s];
-            if (sum > tail) {
-                break;
-            }
-            filter.dropped[s] = 1;
-            ++removedSpecies;
-        }
-    }
-
-    uint64_t affected = 0;
-    for (size_t q = 0; q < queryCnt; ++q) {
-        if (queryTop[q] != NO_INDEX && filter.dropped[queryTop[q]]) {
-            filter.queryTopDropped[q] = 1;
-            affected += filter.queryReads[q];
-        }
-    }
-    for (size_t u = 0; u < ownCnt; ++u) {
-        if (ownTop[u] != NO_INDEX && filter.dropped[ownTop[u]]) {
-            filter.ownTopDropped[u] = 1;
-            ++affected;
-        }
-    }
-
-    std::cout << "Dropped read-mass tail: " << dropPercent << "%: " << removedSpecies << "/"
-              << speciesCnt << " species removed, the top species of " << affected << "/" << topped
-              << " reads" << std::endl;
-    if (removedSpecies == speciesCnt && speciesCnt > 0) {
-        std::cout << "Warning: --drop " << dropPercent << " removed every species." << std::endl;
-    }
+    return topped;
 }
 
 // One row per read group: what the EM saw as the group's query (its pooled
@@ -1491,8 +1598,10 @@ void writeGroupTable(
 //   <out>_classifications.tsv  per-read reclassification, same columns as classify-candidates
 //   <out>_report.tsv           taxonomy report over those reclassified reads
 //   <out>_EM_report.tsv        taxonomy report over the raw EM abundances
-//   <out>_abundance.tsv        per-species EM abundance, read mass, reads it tops, and
-//                              whether --drop removed it
+//   <out>_abundance.tsv        per-species EM abundance, read mass, reads it tops, whether
+//                              the filter removed it (Dropped), reads it tops / read
+//                              mass, and breadth; a species the filter removed shows the read
+//                              mass, top reads and breadth it had when removed
 //   <out>_groups.tsv           (--read-groupings 1) per-group pooled scores and assignment
 
 // The groups live in <output directory>/grouping (groupMap, groups): em builds them there
@@ -1527,10 +1636,6 @@ int emAlgorithm(int argc, const char **argv, const Command &command) {
     // --- Validate the EM knobs before doing any work ---
     if (par.lcaPosterior <= 0.0 || par.lcaPosterior > 1.0) {
         std::cerr << "Error: --lca-posterior must be in (0.0, 1.0]." << std::endl;
-        return 1;
-    }
-    if (par.dropPercent < 0.0 || par.dropPercent >= 100.0) {
-        std::cerr << "Error: --drop must be in [0, 100)." << std::endl;
         return 1;
     }
 
@@ -1688,16 +1793,89 @@ int emAlgorithm(int argc, const char **argv, const Command &command) {
     // --- EM ---
     std::cout << "--------------------" << std::endl;
     std::cout << "Running EM ..." << std::endl;
-    const std::vector<double> theta = runEm(cs, lengthFactorByIdx, par);
+    std::vector<double> theta = runEm(cs, lengthFactorByIdx, par);
     printAbundanceDistribution(theta);
-    const std::vector<double> readMass = readMassOf(cs, theta, lengthFactorByIdx);
-
-    // --- --drop: remove the species of least read mass ---
-    std::cout << "--------------------" << std::endl;
-    std::cout << "Filtering species (--drop " << par.dropPercent << "%) ..." << std::endl;
+    std::vector<double> readMass = readMassOf(cs, theta, lengthFactorByIdx);
     SpeciesFilter filter;
     prepareSpeciesFilter(reader, entryCount, par, cs, useGroups ? &gq : nullptr, filter);
-    filterSpecies(cs, theta, readMass, lengthFactorByIdx, par.dropPercent, filter);
+
+    // --- Breadth ---
+    std::cout << "--------------------" << std::endl;
+    std::cout << "Computing breadth ..." << std::endl;
+    // species2genomeSize.tsv of the DB dir and of each kmer-lists/<name>/ (sub-db layout).
+    const std::unordered_map<TaxID, uint64_t> sp2genomeSize = loadSpeciesGenomeSizes(dbDir);
+    Breadth breadth = breadthOf(reader, entryCount, cs, useGroups ? &gq : nullptr, theta,
+                                lengthFactorByIdx, sp2genomeSize);
+    if (!breadth.anyPosition) {
+        std::cout << "No k-mer positions in the candidate DB (a DB built with --kmer-pos 1 has them); "
+                  << "breadth is NA" << (par.filterBreadth > 0.0 ? " and filters nothing" : "")
+                  << "." << std::endl;
+    } else {
+        std::cout << "Genome sizes          : " << sp2genomeSize.size() << " species (" << dbDir
+                  << ", and its " << SUBDB_DIR_NAME << "/*)" << std::endl;
+    }
+
+    // --- Species filter: remove the species failing a rule, refit the EM, repeat ---
+    // A removed species' row in _abundance.tsv shows what it had when it was removed.
+    const size_t speciesCnt = cs.speciesList.size();
+    std::vector<char> removed(speciesCnt, 0);
+    std::vector<double> shownMass(speciesCnt, 0.0);
+    std::vector<uint64_t> shownTop(speciesCnt, 0);
+    std::vector<double> shownBreadth(speciesCnt, NO_BREADTH);
+    const bool filterOn = par.filterTopRatio > 0.0 || par.filterBreadth > 0.0;
+    if (filterOn) {
+        std::cout << "--------------------" << std::endl;
+        std::cout << "Filtering species (top reads / read mass >= " << par.filterTopRatio << ", breadth >= "
+                  << par.filterBreadth << "), refitting the EM after each round ..." << std::endl;
+        std::vector<uint32_t> queryTop;
+        std::vector<uint32_t> ownTop;
+        std::vector<uint64_t> topReads;
+        size_t removedTotal = 0;
+        for (int round = 1;; ++round) {
+            findTops(cs, theta, lengthFactorByIdx, filter, removed, queryTop, ownTop, topReads);
+            size_t newly = 0, byRatio = 0, byBreadth = 0;
+            for (size_t s = 0; s < speciesCnt; ++s) {
+                if (removed[s]) {
+                    continue;
+                }
+                const double topRatio = readMass[s] > 0.0 ? static_cast<double>(topReads[s]) / readMass[s] : 0.0;
+                const bool failRatio = topRatio < par.filterTopRatio;
+                const bool failBreadth = breadth.value[s] != NO_BREADTH && breadth.value[s] < par.filterBreadth;
+                if (!failRatio && !failBreadth) {
+                    continue;
+                }
+                removed[s] = 1;
+                shownMass[s] = readMass[s];
+                shownTop[s] = topReads[s];
+                shownBreadth[s] = breadth.value[s];
+                ++newly;
+                byRatio += failRatio;
+                byBreadth += failBreadth;
+            }
+            removedTotal += newly;
+            std::cout << "  round " << round << ": " << newly << " species removed (top reads / read mass "
+                      << byRatio << ", breadth " << byBreadth << "), " << (speciesCnt - removedTotal) << " left"
+                      << std::endl;
+            if (newly == 0) {
+                break;
+            }
+            std::cout << "Refitting EM ..." << std::endl;
+            theta = runEm(cs, lengthFactorByIdx, par, &removed, &theta);
+            readMass = readMassOf(cs, theta, lengthFactorByIdx);
+            breadth = breadthOf(reader, entryCount, cs, useGroups ? &gq : nullptr, theta,
+                                lengthFactorByIdx, sp2genomeSize);
+        }
+        std::cout << "Filter removed        : " << removedTotal << "/" << speciesCnt << " species" << std::endl;
+        printAbundanceDistribution(theta);
+    }
+
+    // The reads each surviving species tops, for _abundance.tsv.
+    filter.dropped = removed;
+    {
+        std::vector<uint32_t> queryTop;
+        std::vector<uint32_t> ownTop;
+        findTops(cs, theta, lengthFactorByIdx, filter, removed, queryTop, ownTop, filter.topReads);
+    }
 
     // Species-keyed views for the per-read pass: the surviving species only.
     std::unordered_map<TaxID, double> thetaBySp;
@@ -1751,11 +1929,6 @@ int emAlgorithm(int argc, const char **argv, const Command &command) {
     size_t unreadableCnt = 0;
     size_t groupLabelledCnt = 0;   // grouped reads that took their group's assignment
     size_t groupKeptOwnCnt = 0;    // grouped reads above --group-max-idscore, classified on their own
-    // Reads whose top species --drop removed, by what became of them.
-    size_t deletedCnt = 0;         // single reads (singletons, or every read without groups), left unclassified
-    size_t toGroupCnt = 0;         // grouped reads above --group-max-idscore, given their group's assignment
-    size_t relabelledCnt = 0;      // reads of a group, classified from the species it has left
-    size_t lostCnt = 0;            // of the last two, those left with nothing (unclassified)
 
     const ScoreModel scoreModel(par);
     std::vector<Query> chunk;
@@ -1766,7 +1939,7 @@ int emAlgorithm(int argc, const char **argv, const Command &command) {
 #ifdef OPENMP
 #pragma omp parallel shared(reader, chunk, chunkStart, chunkEnd, thetaBySp, lengthFactorBySp, \
         taxonomy, par, scoreModel, useGroups, cs, gq, qa, filter) \
-        reduction(+:groupLabelledCnt, groupKeptOwnCnt, deletedCnt, toGroupCnt, relabelledCnt, lostCnt)
+        reduction(+:groupLabelledCnt, groupKeptOwnCnt)
 #endif
         {
             int threadIdx = 0;
@@ -1797,24 +1970,12 @@ int emAlgorithm(int argc, const char **argv, const Command &command) {
                 }
                 const uint32_t q = useGroups ? gq.readQuery[i] : static_cast<uint32_t>(i);
                 Query &query = chunk[i - chunkStart];
-                if (filter.readDeleted(i, q)) {
-                    unclassifiedRead(entry, query);
-                    ++deletedCnt;
-                    continue;
-                }
-                const bool toGroup = filter.readToGroup(i);
-                if (useGroups && (!inGroup || takeGroup || toGroup)) {
+                if (useGroups && (!inGroup || takeGroup)) {
                     fillGroupedRead(entry, q, cs, qa, query);
                 } else {
                     reclassifyRead(entry, thetaBySp, lengthFactorBySp,
                                    par.lcaPosterior, scoreModel, taxonomy,
                                    query, scratchScores, scratchSpecies);
-                }
-                if (filter.topDropped(i, q)) {
-                    ++(toGroup ? toGroupCnt : relabelledCnt);
-                    if (query.classification == 0) {
-                        ++lostCnt;
-                    }
                 }
             }
         }
@@ -1838,18 +1999,6 @@ int emAlgorithm(int argc, const char **argv, const Command &command) {
     }
     reporter.closeReadClassificationFile();
     std::cout << "Reads reclassified    : " << reclassifiedCnt << "/" << entryCount << std::endl;
-    if (par.dropPercent > 0.0) {
-        std::cout << "Top species removed   : " << deletedCnt + toGroupCnt + relabelledCnt << " reads: ";
-        if (useGroups) {
-            std::cout << deletedCnt << " singletons deleted, " << toGroupCnt
-                      << " given their group's assignment, " << relabelledCnt
-                      << " took a group classified from its remaining species; " << lostCnt
-                      << " of the kept ones had nothing left (unclassified)";
-        } else {
-            std::cout << deletedCnt << " deleted (left unclassified)";
-        }
-        std::cout << std::endl;
-    }
     if (useGroups) {
         std::cout << "Grouped reads         : " << groupLabelledCnt << " took their group's assignment (idScore <= "
                   << par.groupMaxIdScore << "), " << groupKeptOwnCnt << " kept their own" << std::endl;
@@ -1903,13 +2052,24 @@ int emAlgorithm(int argc, const char **argv, const Command &command) {
         if (!abundanceFile.is_open()) {
             std::cerr << "Error: could not open " << abundanceFileName << " for writing." << std::endl;
         } else {
-            abundanceFile << "#speciesId\tabundance\tread_mass\ttop_mapped_reads#\tDropped\n";
+            abundanceFile << "#speciesId\tabundance\tread_mass\ttop_mapped_reads#\tDropped\ttop_mass_ratio"
+                          << "\tbreadth\n";
             for (const size_t i : order) {
+                const double mass = removed[i] ? shownMass[i] : readMass[i];
+                const uint64_t top = removed[i] ? shownTop[i] : filter.topReads[i];
+                const double shownBreadthOfSpecies = removed[i] ? shownBreadth[i] : breadth.value[i];
                 abundanceFile << taxonomy->getOriginalTaxID(cs.speciesList[i]) << '\t'
                               << theta[i] << '\t'
-                              << readMass[i] << '\t'
-                              << filter.topReads[i] << '\t'
-                              << static_cast<int>(filter.dropped[i]) << '\n';
+                              << mass << '\t'
+                              << top << '\t'
+                              << static_cast<int>(filter.dropped[i]) << '\t'
+                              << (mass > 0.0 ? static_cast<double>(top) / mass : 0.0) << '\t';
+                if (shownBreadthOfSpecies == NO_BREADTH) {
+                    abundanceFile << "NA";
+                } else {
+                    abundanceFile << shownBreadthOfSpecies;
+                }
+                abundanceFile << '\n';
             }
             abundanceFile.close();
         }
