@@ -412,19 +412,20 @@ LocalParameters::LocalParameters() :
                 "--filter-top-ratio",
                 "em: remove the species whose top reads / read mass is below this, then refit the EM",
                 "em: remove a species when the reads it tops (highest posterior) over the sum of its posteriors "
-                "is below this, or it fails --filter-breadth. The EM is refitted until none is removed. "
+                "is below this, or it fails --filter-breadth-ratio. The EM is refitted until none is removed. "
                 "0 disables. Default: 0.5",
                 typeid(double),
                 (void *) &filterTopRatio,
                 "^[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?$"),
-        FILTER_BREADTH(FILTER_BREADTH_ID,
-                "--filter-breadth",
-                "em: remove the species whose breadth is below this, then refit the EM",
-                "em: as --filter-top-ratio, for the breadth: the expected fraction of the genome covered by "
-                "its reads, weighted by their posteriors. Species without k-mer positions or a genome size are "
-                "kept. Default: 0.05",
+        FILTER_BREADTH_RATIO(FILTER_BREADTH_RATIO_ID,
+                "--filter-breadth-ratio",
+                "em: remove the species whose breadth / expected breadth is below this, then refit the EM",
+                "em: as --filter-top-ratio, for the genome breadth its reads cover (weighted by their posteriors) "
+                "over the breadth the same reads would cover placed at random: about 1 for reads spread over the "
+                "genome, low for reads piled on a few regions. Species without k-mer positions or a genome size "
+                "are kept. 0 disables. Default: 0.5",
                 typeid(double),
-                (void *) &filterBreadth,
+                (void *) &filterBreadthRatio,
                 "^[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?$"),
         MAX_ITER(MAX_ITER_ID,
                 "--max-iter",
@@ -1103,7 +1104,7 @@ LocalParameters::LocalParameters() :
     priorMass = 0.01;
     lcaPosterior = 0.9;
     filterTopRatio = 0.5;
-    filterBreadth = 0.05;
+    filterBreadthRatio = 0.5;
     maxIter = 1000;
     tol = 1e-6;
     emScoreMode = 1;
@@ -1387,7 +1388,7 @@ LocalParameters::LocalParameters() :
     // reclassification
     emAlgorithm.push_back(&LCA_POSTERIOR);
     emAlgorithm.push_back(&FILTER_TOP_RATIO);
-    emAlgorithm.push_back(&FILTER_BREADTH);
+    emAlgorithm.push_back(&FILTER_BREADTH_RATIO);
     // read grouping
     emAlgorithm.push_back(&READ_GROUPINGS);
     emAlgorithm.push_back(&GROUP_WEIGHT);

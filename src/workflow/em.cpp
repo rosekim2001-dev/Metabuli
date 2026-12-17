@@ -838,20 +838,36 @@ std::vector<double> readMassOf(
 // bins of its k-mers matching the species, and is the species' with probability gamma, its
 // posterior on the species (a grouped read's is its group's):
 //   breadth = sum_bins [1 - prod_{reads covering the bin} (1 - gamma)] / B
-// the expected fraction of the genome the species' reads cover.
+// the expected fraction of the genome the species' reads cover. The filter compares it with
+// what the same reads would cover placed uniformly at random, a read covering c bins then
+// covering any one bin with probability gamma * c / B:
+//   expected breadth = 1 - prod_reads (1 - gamma * c / B)
+//   breadth ratio    = breadth / expected breadth
+// About 1 for reads spread over the genome, whatever their number (a single read gives exactly
+// 1); low for reads piled on a few regions.
 
 constexpr uint64_t MAX_POSITION_BINS = 65535;   // posIds are 16 bit
 constexpr double NO_BREADTH = -1.0;             // breadth not evaluable
 
 struct Breadth {
-    std::vector<double> value;   // per species; NO_BREADTH without a genome size or positioned reads
-    bool anyPosition = false;    // the candidate DB holds k-mer positions
+    // Per species; NO_BREADTH without a genome size or positioned reads.
+    std::vector<double> value;      // observed
+    std::vector<double> expected;   // reads placed at random
+    std::vector<double> ratio;      // value / expected
+    bool anyPosition = false;       // the candidate DB holds k-mer positions
 };
 
 // One position bin of one read's candidate, for the breadth pass.
 struct BinHit {
     uint32_t spIdx;
     uint16_t bin;   // posId - 1
+    double gamma;
+};
+
+// The bins one read's candidate covers, for the expected breadth.
+struct ReadSpan {
+    uint32_t spIdx;
+    uint32_t binCnt;
     double gamma;
 };
 
@@ -886,17 +902,21 @@ Breadth breadthOf(
         }
     }
 
-    // log prod (1 - gamma) per covered bin of each species.
+    // log prod (1 - gamma) per covered bin of each species, and log prod (1 - gamma * c / B) over
+    // its reads.
     std::vector<std::unordered_map<uint16_t, double>> logUncovered(speciesCnt);
+    std::vector<double> logExpectedUncovered(speciesCnt, 0.0);
     Breadth result;
     std::vector<std::vector<BinHit>> chunk;
+    std::vector<std::vector<ReadSpan>> chunkSpans;
     for (size_t chunkStart = 0; chunkStart < entryCount; chunkStart += OUTPUT_CHUNK) {
         const size_t chunkEnd = std::min(entryCount, chunkStart + OUTPUT_CHUNK);
         chunk.assign(chunkEnd - chunkStart, std::vector<BinHit>());
+        chunkSpans.assign(chunkEnd - chunkStart, std::vector<ReadSpan>());
         bool chunkHasPosition = false;
 #ifdef OPENMP
-#pragma omp parallel shared(reader, cs, gq, theta, lengthFactor, denom, binCnt, chunk, chunkStart, chunkEnd) \
-        reduction(||:chunkHasPosition)
+#pragma omp parallel shared(reader, cs, gq, theta, lengthFactor, denom, binCnt, chunk, chunkSpans, chunkStart, \
+        chunkEnd) reduction(||:chunkHasPosition)
 #endif
         {
             int threadIdx = 0;
@@ -939,8 +959,13 @@ Breadth breadthOf(
                     if (gamma <= 0.0) {
                         continue;
                     }
+                    uint32_t covered = 0;
                     for (auto it = first; it != candidate.kmerPositions.end() && *it <= binCnt[sp]; ++it) {
                         chunk[i - chunkStart].push_back(BinHit{sp, static_cast<uint16_t>(*it - 1), gamma});
+                        ++covered;
+                    }
+                    if (covered > 0) {
+                        chunkSpans[i - chunkStart].push_back(ReadSpan{sp, covered, gamma});
                     }
                 }
             }
@@ -950,7 +975,7 @@ Breadth breadthOf(
         // Each thread owns the species of its residue and takes the reads in order, so every
         // product multiplies its terms in the same order at any thread count.
 #ifdef OPENMP
-#pragma omp parallel shared(chunk, logUncovered)
+#pragma omp parallel shared(chunk, chunkSpans, logUncovered, logExpectedUncovered, binCnt)
 #endif
         {
             size_t threadIdx = 0;
@@ -968,10 +993,21 @@ Breadth breadthOf(
                     logUncovered[hit.spIdx][hit.bin] += std::log1p(-hit.gamma);
                 }
             }
+            for (const std::vector<ReadSpan> &spans : chunkSpans) {
+                for (const ReadSpan &span : spans) {
+                    if (span.spIdx % threadCnt != threadIdx) {
+                        continue;
+                    }
+                    logExpectedUncovered[span.spIdx] += std::log1p(
+                        -span.gamma * static_cast<double>(span.binCnt) / static_cast<double>(binCnt[span.spIdx]));
+                }
+            }
         }
     }
 
     result.value.assign(speciesCnt, NO_BREADTH);
+    result.expected.assign(speciesCnt, NO_BREADTH);
+    result.ratio.assign(speciesCnt, NO_BREADTH);
 #ifdef OPENMP
 #pragma omp parallel for schedule(dynamic, 64)
 #endif
@@ -987,6 +1023,10 @@ Breadth breadthOf(
             covered += 1.0 - std::exp(bin.second);
         }
         result.value[s] = covered / static_cast<double>(binCnt[s]);
+        result.expected[s] = 1.0 - std::exp(logExpectedUncovered[s]);
+        if (result.expected[s] > 0.0) {
+            result.ratio[s] = result.value[s] / result.expected[s];
+        }
     }
     return result;
 }
@@ -1597,8 +1637,9 @@ void writeGroupTable(
 // Outputs (<out> = <output directory>/<job ID>, matching classify-candidates):
 //   <out>_classifications.tsv  per-read reclassification, same columns as classify-candidates
 //   <out>_report.tsv           taxonomy report over those reclassified reads
-//   <out>_EM_report.tsv        taxonomy report over the raw EM abundances
-//   <out>_abundance.tsv        per-species EM abundance, read mass, reads it tops, whether
+//   <out>_EM_report.tsv        taxonomy report over the EM read mass of each species
+//   <out>_abundance.tsv        per-species EM abundance (read mass share, without the
+//                              --prior-mass pseudocount), read mass, reads it tops, whether
 //                              the filter removed it (Dropped), reads it tops / read
 //                              mass, and breadth; a species the filter removed shows the read
 //                              mass, top reads and breadth it had when removed
@@ -1808,7 +1849,7 @@ int emAlgorithm(int argc, const char **argv, const Command &command) {
                                 lengthFactorByIdx, sp2genomeSize);
     if (!breadth.anyPosition) {
         std::cout << "No k-mer positions in the candidate DB (a DB built with --kmer-pos 1 has them); "
-                  << "breadth is NA" << (par.filterBreadth > 0.0 ? " and filters nothing" : "")
+                  << "breadth is NA" << (par.filterBreadthRatio > 0.0 ? " and filters nothing" : "")
                   << "." << std::endl;
     } else {
         std::cout << "Genome sizes          : " << sp2genomeSize.size() << " species (" << dbDir
@@ -1822,11 +1863,14 @@ int emAlgorithm(int argc, const char **argv, const Command &command) {
     std::vector<double> shownMass(speciesCnt, 0.0);
     std::vector<uint64_t> shownTop(speciesCnt, 0);
     std::vector<double> shownBreadth(speciesCnt, NO_BREADTH);
-    const bool filterOn = par.filterTopRatio > 0.0 || par.filterBreadth > 0.0;
+    std::vector<double> shownExpected(speciesCnt, NO_BREADTH);
+    std::vector<double> shownBreadthRatio(speciesCnt, NO_BREADTH);
+    const bool filterOn = par.filterTopRatio > 0.0 || par.filterBreadthRatio > 0.0;
     if (filterOn) {
         std::cout << "--------------------" << std::endl;
-        std::cout << "Filtering species (top reads / read mass >= " << par.filterTopRatio << ", breadth >= "
-                  << par.filterBreadth << "), refitting the EM after each round ..." << std::endl;
+        std::cout << "Filtering species (top reads / read mass >= " << par.filterTopRatio
+                  << ", breadth / expected breadth >= " << par.filterBreadthRatio
+                  << "), refitting the EM after each round ..." << std::endl;
         std::vector<uint32_t> queryTop;
         std::vector<uint32_t> ownTop;
         std::vector<uint64_t> topReads;
@@ -1840,7 +1884,7 @@ int emAlgorithm(int argc, const char **argv, const Command &command) {
                 }
                 const double topRatio = readMass[s] > 0.0 ? static_cast<double>(topReads[s]) / readMass[s] : 0.0;
                 const bool failRatio = topRatio < par.filterTopRatio;
-                const bool failBreadth = breadth.value[s] != NO_BREADTH && breadth.value[s] < par.filterBreadth;
+                const bool failBreadth = breadth.ratio[s] != NO_BREADTH && breadth.ratio[s] < par.filterBreadthRatio;
                 if (!failRatio && !failBreadth) {
                     continue;
                 }
@@ -1848,13 +1892,15 @@ int emAlgorithm(int argc, const char **argv, const Command &command) {
                 shownMass[s] = readMass[s];
                 shownTop[s] = topReads[s];
                 shownBreadth[s] = breadth.value[s];
+                shownExpected[s] = breadth.expected[s];
+                shownBreadthRatio[s] = breadth.ratio[s];
                 ++newly;
                 byRatio += failRatio;
                 byBreadth += failBreadth;
             }
             removedTotal += newly;
             std::cout << "  round " << round << ": " << newly << " species removed (top reads / read mass "
-                      << byRatio << ", breadth " << byBreadth << "), " << (speciesCnt - removedTotal) << " left"
+                      << byRatio << ", breadth ratio " << byBreadth << "), " << (speciesCnt - removedTotal) << " left"
                       << std::endl;
             if (newly == 0) {
                 break;
@@ -1867,6 +1913,23 @@ int emAlgorithm(int argc, const char **argv, const Command &command) {
         }
         std::cout << "Filter removed        : " << removedTotal << "/" << speciesCnt << " species" << std::endl;
         printAbundanceDistribution(theta);
+    }
+
+    // Abundance without the uniform prior, for _abundance.tsv and _EM_report.tsv: each
+    // surviving species' read mass over the read mass of all of them.
+    std::vector<double> abundance(speciesCnt, 0.0);
+    {
+        double keptMass = 0.0;
+        for (size_t s = 0; s < speciesCnt; ++s) {
+            if (!removed[s]) {
+                keptMass += readMass[s];
+            }
+        }
+        for (size_t s = 0; s < speciesCnt; ++s) {
+            if (!removed[s] && keptMass > 0.0) {
+                abundance[s] = readMass[s] / keptMass;
+            }
+        }
     }
 
     // The reads each surviving species tops, for _abundance.tsv.
@@ -2018,12 +2081,15 @@ int emAlgorithm(int argc, const char **argv, const Command &command) {
                              avgScores, ReportType::Default);
 
     // --- Report over the raw EM abundances ---
-    // theta is a distribution over the read mass that had at least one candidate,
-    // so the remainder is reported as unclassified.
+    // Each surviving species counts its read mass (rounded), without the uniform prior
+    // theta carries; the reads left over are reported as unclassified.
     std::unordered_map<TaxID, unsigned int> emTaxCounts;
     unsigned long long explained = 0;
     for (size_t i = 0; i < cs.speciesList.size(); ++i) {
-        const unsigned int count = static_cast<unsigned int>(theta[i] * cs.totalMass);
+        if (removed[i]) {
+            continue;
+        }
+        const unsigned int count = static_cast<unsigned int>(std::llround(readMass[i]));
         if (count == 0) {
             continue;
         }
@@ -2041,9 +2107,9 @@ int emAlgorithm(int argc, const char **argv, const Command &command) {
     {
         std::vector<size_t> order(cs.speciesList.size());
         std::iota(order.begin(), order.end(), 0);
-        std::sort(order.begin(), order.end(), [&theta, &cs](size_t a, size_t b) {
-            if (theta[a] != theta[b]) {
-                return theta[a] > theta[b];
+        std::sort(order.begin(), order.end(), [&abundance, &cs](size_t a, size_t b) {
+            if (abundance[a] != abundance[b]) {
+                return abundance[a] > abundance[b];
             }
             return cs.speciesList[a] < cs.speciesList[b];
         });
@@ -2053,21 +2119,27 @@ int emAlgorithm(int argc, const char **argv, const Command &command) {
             std::cerr << "Error: could not open " << abundanceFileName << " for writing." << std::endl;
         } else {
             abundanceFile << "#speciesId\tabundance\tread_mass\ttop_mapped_reads#\tDropped\ttop_mass_ratio"
-                          << "\tbreadth\n";
+                          << "\tbreadth\texpected_breadth\tbreadth_ratio\n";
             for (const size_t i : order) {
                 const double mass = removed[i] ? shownMass[i] : readMass[i];
                 const uint64_t top = removed[i] ? shownTop[i] : filter.topReads[i];
-                const double shownBreadthOfSpecies = removed[i] ? shownBreadth[i] : breadth.value[i];
+                const double breadthCols[3] = {
+                    removed[i] ? shownBreadth[i] : breadth.value[i],
+                    removed[i] ? shownExpected[i] : breadth.expected[i],
+                    removed[i] ? shownBreadthRatio[i] : breadth.ratio[i]};
                 abundanceFile << taxonomy->getOriginalTaxID(cs.speciesList[i]) << '\t'
-                              << theta[i] << '\t'
+                              << abundance[i] << '\t'
                               << mass << '\t'
                               << top << '\t'
                               << static_cast<int>(filter.dropped[i]) << '\t'
-                              << (mass > 0.0 ? static_cast<double>(top) / mass : 0.0) << '\t';
-                if (shownBreadthOfSpecies == NO_BREADTH) {
-                    abundanceFile << "NA";
-                } else {
-                    abundanceFile << shownBreadthOfSpecies;
+                              << (mass > 0.0 ? static_cast<double>(top) / mass : 0.0);
+                for (const double value : breadthCols) {
+                    abundanceFile << '\t';
+                    if (value == NO_BREADTH) {
+                        abundanceFile << "NA";
+                    } else {
+                        abundanceFile << value;
+                    }
                 }
                 abundanceFile << '\n';
             }
@@ -2079,7 +2151,7 @@ int emAlgorithm(int argc, const char **argv, const Command &command) {
         for (size_t r = 0; r < order.size() && r < MAX_REPORT_ROWS; ++r) {
             const size_t i = order[r];
             std::cout << taxonomy->getOriginalTaxID(cs.speciesList[i]) << '\t'
-                      << theta[i] << std::endl;
+                      << abundance[i] << std::endl;
         }
         if (order.size() > MAX_REPORT_ROWS) {
             std::cout << "... (" << (order.size() - MAX_REPORT_ROWS) << " more species)" << std::endl;
